@@ -8,213 +8,225 @@ const prisma2026 = new PrismaClient2026({ log: ['warn', 'error'], });
 // const currentMonth = (new Date()).getMonth() + 1;
 const currentMonth = 3;
 
+// Filters shared by the detail list and the summaries, so both read the same rows.
+function buildSalesQuery(req) {
+  const search = req.query.search?.trim() || '';
+  const cabangParam = req.query.cabang || '';
+  const cabangArray = cabangParam ? cabangParam.split(',').map(s => s.trim()).filter(Boolean) : []; // Filter empty strings
+  const vendorParam = req.query.vendor || '';
+  const vendorArray = vendorParam ? vendorParam.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const barangParam = req.query.barang || '';
+  const barangArray = barangParam ? barangParam.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const startDate = req.query.start_date || null;
+  const endDate = req.query.end_date || null;
+  const searchQuery = `%${search}%`;
+  const userRole = req.user.role;
+  const userName = req.user.username;
+  const userCabang = req.user.cabang;
+  const userVendor = req.user.vendor;
+
+  if (!startDate || !endDate) {
+    return { error: "Start date and end date are required" };
+  }
+
+  const startYear = new Date(startDate).getFullYear();
+  const endYear = new Date(endDate).getFullYear();
+  if (startYear !== endYear) {
+    return { error: "Start date and end date must be in the same year" };
+  }
+
+  const prismaBase = new Date(startDate).getFullYear() === 2026 ? prisma2026 : prisma;
+  const PrismaWhere = new Date(startDate).getFullYear() === 2026 ? Prisma2026 : Prisma;
+
+  // Apply user role logic for default filters
+  if (userRole != 'ADM') {
+    if (cabangArray.length === 0 && userCabang) { // Ensure userCabang is valid
+      cabangArray.push(userCabang);
+    }
+  }
+
+  if (userVendor) {
+    if (vendorArray.length === 0 && userVendor) { // Ensure userVendor is valid
+      vendorArray.push(userVendor);
+    }
+  }
+
+  // Main data query and count query share the same columns and FROM/WHERE,
+  // so the total always matches the rows the user can page through.
+  const salesColumns = PrismaWhere.sql`
+      d.NamaDept,
+      d.KepalaCabang,
+      sih.KodeWil,
+      s.NamaSales,
+      s2.NamaSales AS NamaSpv,
+      r.RayonName,
+      FORMAT(sih.TglFaktur, 'dd/MM/yyyy') AS TglFaktur,
+      sih.NoBukti,
+      cg.CustomerGroupName,
+      be.BusinessEntityName,
+      c.KodeLgn,
+      c.NamaLgn,
+      c.Alamat1,
+      i.KodeItem,
+      i.NamaBarang,
+      is3.NamaLgn AS NamaSupplier,
+      bc.BusinessCentreName,
+      ISNULL(ispbd.SalesPrice / NULLIF(i.KonversiSatuanDasar, 0), 0) as BasePriceSatuanTerkecil,
+      ispbd.SalesPrice as BasePrice,
+      -- HargaJual is the price actually invoiced and posted to GL (410101), the same basis
+      -- MASERP's sales report uses. sii.Hna is a rounded copy (e.g. 13468 vs 13469) and
+      -- is 0 on discount claim invoices, so it is not used for values.
+      sii.HargaJual AS Hna,
+      -- Qty: negative for RS, positive otherwise
+      CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END AS Qty,
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) * i.KonversiSatuanDasar AS QtySatuanTerkecil,
+      sii.SatuanNs,
+      -- ValueHNA
+      (sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) AS ValueHNA,
+      ispbd.SalesPrice *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) AS ValueBasePrice,
+      -- ValueNett
+      ((sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END))
+      -
+      ((sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) * sii.ItemDisPsn / 100) AS ValueNett,
+      -- TotalValueDisc
+      ((sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) * sii.ItemDisPsn / 100) AS TotalValueDisc,
+      -- Distributor Discount
+      ((sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) * sii.DiscountDistributorPsn / 100) AS ValueDiscDist,
+      -- Principle Discount
+      ((sii.HargaJual) *
+      (CASE 
+          WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
+              THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+          ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
+      END) * sii.DiscountPrinciplePsn / 100) AS ValueDiscPrinc,
+      sii.ItemDisPsn AS TotalDiscPsn,
+      sii.DiscountDistributorPsn AS DiscDistPsn,
+      sii.DiscountPrinciplePsn AS DiscPrincPsn,
+      bnt.BatchNumber,
+      FORMAT(bnt.TglExpired, 'dd/MM/yyyy') AS TglExpired,
+      c.Province,
+      c.Regency,
+      c.District,
+      c.Village,
+      CASE
+          WHEN sih.TipeJual = 'E' THEN 'E-Katalog'
+          WHEN sih.TipeJual = 'R' THEN 'Non E-Katalong'
+          ELSE ''
+      END AS TipeJual,
+      sih.PoLanggan,
+      sii.PromotionCode,
+      p.PromotionName
+  `;
+
+  const salesFromWhere = PrismaWhere.sql`
+  FROM SalesInvoiceHeaders sih
+  JOIN SalesInvoiceItems sii
+      ON sih.SalesInvoiceHeaderId = sii.SalesInvoiceHeaderId
+  JOIN BatchNumberTransactions bnt
+      ON bnt.InventoryStockId = sii.InventoryStockId
+      AND (
+            -- Penjualan normal: match by AllNoSj
+            (
+                SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) <> 'RS'
+                AND bnt.ParentTransaction = sih.AllNoSj
+            )
+            OR
+            -- Retur: match by SalesInvoiceHeaderId
+            (
+                SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS'
+                AND bnt.ParentTransactionId = sih.SalesInvoiceHeaderId
+            )
+        ) 
+  JOIN InventoryStocks is2 ON bnt.InventoryStockId = is2.InventoryStockId
+  JOIN Inventories i ON is2.InventoryId = i.InventoryId
+  JOIN Departments d ON d.KodeDept = sih.KodeCc
+  JOIN Salesmen s ON s.KodeSales = sih.KodeSales
+  JOIN Salesmen s2 ON s2.KodeSales = s.KodeSalesSupport
+  JOIN Customers c ON c.CustomerId = sih.CustomerId
+  JOIN RayonDistricts rd ON c.DistrictId = rd.DistrictId
+  JOIN Rayons r ON rd.RayonCode = r.RayonCode
+  JOIN CustomerGroups cg ON c.CustomerGroupId = cg.CustomerGroupId
+  JOIN BusinessEntities be ON c.BusinessEntityId = be.BusinessEntityId
+  JOIN InventorySuppliers is3 ON is3.InventoryId = i.InventoryId and is3.IsForSalesInvoice = 1
+  JOIN BusinessCentres bc ON bc.BusinessCentreCode = is3.BusinessCentreCode
+  LEFT JOIN Promotions p ON p.PromotionCode = sii.PromotionCode
+  join InventorySalesPriceByDates ispbd on i.InventoryId = ispbd.InventoryId 
+  	and ispbd.StartingDate <= sih.TglFaktur
+  	AND (
+	        sih.TglFaktur < DATEADD(day, 1, CAST(ispbd.EndDate AS DATE))
+	        OR ispbd.EndDate IS NULL
+	    )
+    WHERE sih.TglFaktur >= ${startDate + ' 00:00:00'} and sih.TglFaktur <= ${endDate + ' 23:59:59'}
+      ${cabangArray.length > 0
+      ? PrismaWhere.sql`AND sih.KodeCc IN (${PrismaWhere.join(cabangArray)})`
+      : PrismaWhere.sql``}
+      ${barangArray.length > 0
+      ? PrismaWhere.sql`AND i.KodeItem IN (${PrismaWhere.join(barangArray)})`
+      : PrismaWhere.sql``}
+      ${vendorArray.length > 0
+      ? PrismaWhere.sql`AND is3.KodeLgn IN (${PrismaWhere.join(vendorArray)})`
+      : PrismaWhere.sql``}
+      AND (
+          c.KodeLgn LIKE ${searchQuery} OR c.NamaLgn LIKE ${searchQuery}
+          OR i.KodeItem LIKE ${searchQuery} OR i.NamaBarang LIKE ${searchQuery}
+          OR sih.NoBukti LIKE ${searchQuery} OR sih.AllNoSj LIKE ${searchQuery}
+          OR sih.KodeWil LIKE ${searchQuery} OR s.KodeSales LIKE ${searchQuery} OR s2.KodeSales LIKE ${searchQuery}
+          OR sih.PoLanggan LIKE ${searchQuery} OR p.PromotionCode LIKE ${searchQuery}
+      )
+  `;
+
+  return { prismaBase, PrismaWhere, salesColumns, salesFromWhere };
+}
+
 router.get("/", async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
     const pageSize = parseInt(req.query.per_page) || 10;
-    const search = req.query.search?.trim() || '';
     const skip = (page - 1) * pageSize;
-    const cabangParam = req.query.cabang || '';
-    const cabangArray = cabangParam ? cabangParam.split(',').map(s => s.trim()).filter(Boolean) : []; // Filter empty strings
-    const vendorParam = req.query.vendor || '';
-    const vendorArray = vendorParam ? vendorParam.split(',').map(s => s.trim()).filter(Boolean) : [];
-    const barangParam = req.query.barang || '';
-    const barangArray = barangParam ? barangParam.split(',').map(s => s.trim()).filter(Boolean) : [];
-    const startDate = req.query.start_date || null;
-    const endDate = req.query.end_date || null;
-    const searchQuery = `%${search}%`;
-    const userRole = req.user.role;
-    const userName = req.user.username;
-    const userCabang = req.user.cabang;
-    const userVendor = req.user.vendor;
 
-    if (!startDate || !endDate) {
-      return res.status(400).json({ error: "Start date and end date are required" });
+    const query = buildSalesQuery(req);
+    if (query.error) {
+      return res.status(400).json({ error: query.error });
     }
-
-    const startYear = new Date(startDate).getFullYear();
-    const endYear = new Date(endDate).getFullYear();
-    if (startYear !== endYear) {
-      return res.status(400).json({ error: "Start date and end date must be in the same year" });
-    }
-
-    const prismaBase = new Date(startDate).getFullYear() === 2026 ? prisma2026 : prisma;
-    const PrismaWhere = new Date(startDate).getFullYear() === 2026 ? Prisma2026 : Prisma;
-
-    // Apply user role logic for default filters
-    if (userRole != 'ADM') {
-      if (cabangArray.length === 0 && userCabang) { // Ensure userCabang is valid
-        cabangArray.push(userCabang);
-      }
-    }
-
-    if (userVendor) {
-      if (vendorArray.length === 0 && userVendor) { // Ensure userVendor is valid
-        vendorArray.push(userVendor);
-      }
-    }
-
-    // Main data query and count query share the same columns and FROM/WHERE,
-    // so the total always matches the rows the user can page through.
-    const salesColumns = PrismaWhere.sql`
-        d.NamaDept,
-        d.KepalaCabang,
-        sih.KodeWil,
-        s.NamaSales,
-        s2.NamaSales AS NamaSpv,
-        r.RayonName,
-        FORMAT(sih.TglFaktur, 'dd/MM/yyyy') AS TglFaktur,
-        sih.NoBukti,
-        cg.CustomerGroupName,
-        be.BusinessEntityName,
-        c.KodeLgn,
-        c.NamaLgn,
-        c.Alamat1,
-        i.KodeItem,
-        i.NamaBarang,
-        is3.NamaLgn AS NamaSupplier,
-        bc.BusinessCentreName,
-        ISNULL(ispbd.SalesPrice / NULLIF(i.KonversiSatuanDasar, 0), 0) as BasePriceSatuanTerkecil,
-        ispbd.SalesPrice as BasePrice,
-        -- HargaJual is the price actually invoiced and posted to GL (410101), the same basis
-        -- MASERP's sales report uses. sii.Hna is a rounded copy (e.g. 13468 vs 13469) and
-        -- is 0 on discount claim invoices, so it is not used for values.
-        sii.HargaJual AS Hna,
-        -- Qty: negative for RS, positive otherwise
-        CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END AS Qty,
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) * i.KonversiSatuanDasar AS QtySatuanTerkecil,
-        sii.SatuanNs,
-        -- ValueHNA
-        (sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) AS ValueHNA,
-        ispbd.SalesPrice *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) AS ValueBasePrice,
-        -- ValueNett
-        ((sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END))
-        -
-        ((sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) * sii.ItemDisPsn / 100) AS ValueNett,
-        -- TotalValueDisc
-        ((sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) * sii.ItemDisPsn / 100) AS TotalValueDisc,
-        -- Distributor Discount
-        ((sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) * sii.DiscountDistributorPsn / 100) AS ValueDiscDist,
-        -- Principle Discount
-        ((sii.HargaJual) *
-        (CASE 
-            WHEN SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS' 
-                THEN -1 * ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-            ELSE ABS(COALESCE(bnt.Qty, sii.Qty, 0))
-        END) * sii.DiscountPrinciplePsn / 100) AS ValueDiscPrinc,
-        sii.ItemDisPsn AS TotalDiscPsn,
-        sii.DiscountDistributorPsn AS DiscDistPsn,
-        sii.DiscountPrinciplePsn AS DiscPrincPsn,
-        bnt.BatchNumber,
-        FORMAT(bnt.TglExpired, 'dd/MM/yyyy') AS TglExpired,
-        c.Province,
-        c.Regency,
-        c.District,
-        c.Village,
-        CASE
-            WHEN sih.TipeJual = 'E' THEN 'E-Katalog'
-            WHEN sih.TipeJual = 'R' THEN 'Non E-Katalong'
-            ELSE ''
-        END AS TipeJual,
-        sih.PoLanggan,
-        sii.PromotionCode,
-        p.PromotionName
-    `;
-
-    const salesFromWhere = PrismaWhere.sql`
-    FROM SalesInvoiceHeaders sih
-    JOIN SalesInvoiceItems sii
-        ON sih.SalesInvoiceHeaderId = sii.SalesInvoiceHeaderId
-    JOIN BatchNumberTransactions bnt
-        ON bnt.InventoryStockId = sii.InventoryStockId
-        AND (
-              -- Penjualan normal: match by AllNoSj
-              (
-                  SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) <> 'RS'
-                  AND bnt.ParentTransaction = sih.AllNoSj
-              )
-              OR
-              -- Retur: match by SalesInvoiceHeaderId
-              (
-                  SUBSTRING(sih.NoBukti, CHARINDEX('/', sih.NoBukti) + 1, 2) = 'RS'
-                  AND bnt.ParentTransactionId = sih.SalesInvoiceHeaderId
-              )
-          ) 
-    JOIN InventoryStocks is2 ON bnt.InventoryStockId = is2.InventoryStockId
-    JOIN Inventories i ON is2.InventoryId = i.InventoryId
-    JOIN Departments d ON d.KodeDept = sih.KodeCc
-    JOIN Salesmen s ON s.KodeSales = sih.KodeSales
-    JOIN Salesmen s2 ON s2.KodeSales = s.KodeSalesSupport
-    JOIN Customers c ON c.CustomerId = sih.CustomerId
-    JOIN RayonDistricts rd ON c.DistrictId = rd.DistrictId
-    JOIN Rayons r ON rd.RayonCode = r.RayonCode
-    JOIN CustomerGroups cg ON c.CustomerGroupId = cg.CustomerGroupId
-    JOIN BusinessEntities be ON c.BusinessEntityId = be.BusinessEntityId
-    JOIN InventorySuppliers is3 ON is3.InventoryId = i.InventoryId and is3.IsForSalesInvoice = 1
-    JOIN BusinessCentres bc ON bc.BusinessCentreCode = is3.BusinessCentreCode
-    LEFT JOIN Promotions p ON p.PromotionCode = sii.PromotionCode
-    join InventorySalesPriceByDates ispbd on i.InventoryId = ispbd.InventoryId 
-    	and ispbd.StartingDate <= sih.TglFaktur
-    	AND (
-	        sih.TglFaktur < DATEADD(day, 1, CAST(ispbd.EndDate AS DATE))
-	        OR ispbd.EndDate IS NULL
-	    )
-      WHERE sih.TglFaktur >= ${startDate + ' 00:00:00'} and sih.TglFaktur <= ${endDate + ' 23:59:59'}
-        ${cabangArray.length > 0
-        ? PrismaWhere.sql`AND sih.KodeCc IN (${PrismaWhere.join(cabangArray)})`
-        : PrismaWhere.sql``}
-        ${barangArray.length > 0
-        ? PrismaWhere.sql`AND i.KodeItem IN (${PrismaWhere.join(barangArray)})`
-        : PrismaWhere.sql``}
-        ${vendorArray.length > 0
-        ? PrismaWhere.sql`AND is3.KodeLgn IN (${PrismaWhere.join(vendorArray)})`
-        : PrismaWhere.sql``}
-        AND (
-            c.KodeLgn LIKE ${searchQuery} OR c.NamaLgn LIKE ${searchQuery}
-            OR i.KodeItem LIKE ${searchQuery} OR i.NamaBarang LIKE ${searchQuery}
-            OR sih.NoBukti LIKE ${searchQuery} OR sih.AllNoSj LIKE ${searchQuery}
-            OR sih.KodeWil LIKE ${searchQuery} OR s.KodeSales LIKE ${searchQuery} OR s2.KodeSales LIKE ${searchQuery}
-            OR sih.PoLanggan LIKE ${searchQuery} OR p.PromotionCode LIKE ${searchQuery}
-        )
-    `;
+    const { prismaBase, salesColumns, salesFromWhere } = query;
 
     // --- Main Data Query ---
     const sales = await prismaBase.$queryRaw`
@@ -252,6 +264,59 @@ router.get("/", async (req, res) => {
     // Return a more detailed error message
     return res.status(500).json({
       error: "Failed to fetch sales",
+      details: process.env.NODE_ENV === 'development' ? error.message || String(error) : 'An internal server error occurred'
+    });
+  }
+});
+
+// Customer groups counted as subdist; every other group is non subdist.
+const SUBDIST_GROUP_CODES = ['FAS', 'SDP'];
+
+// Sales summed per branch and per jenis (Subdist / Reguler), over the same rows as the detail list. ADM and FAS only.
+// GROUPING SETS adds a total per branch (IsCabangTotal), a total per jenis across all branches
+// (IsJenisTotal) and a grand total (IsGrandTotal).
+router.get("/summary-subdist", async (req, res) => {
+  try {
+    if (!['ADM', 'FAS'].includes(req.user.role)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const query = buildSalesQuery(req);
+    if (query.error) {
+      return res.status(400).json({ error: query.error });
+    }
+    const { prismaBase, PrismaWhere, salesColumns, salesFromWhere } = query;
+
+    const rows = await prismaBase.$queryRaw`
+      SELECT
+        x.Kelompok,
+        x.NamaDept,
+        CASE WHEN GROUPING(x.NamaDept) = 0 AND GROUPING(x.Kelompok) = 1 THEN 1 ELSE 0 END AS IsCabangTotal,
+        CASE WHEN GROUPING(x.NamaDept) = 1 AND GROUPING(x.Kelompok) = 0 THEN 1 ELSE 0 END AS IsJenisTotal,
+        CASE WHEN GROUPING(x.NamaDept) = 1 AND GROUPING(x.Kelompok) = 1 THEN 1 ELSE 0 END AS IsGrandTotal,
+        SUM(x.ValueHNA) AS ValueHNA,
+        SUM(x.ValueDiscDist) AS ValueDiscDist,
+        SUM(x.ValueDiscPrinc) AS ValueDiscPrinc,
+        SUM(x.TotalValueDisc) AS TotalValueDisc
+      FROM (
+        SELECT DISTINCT ${salesColumns},
+          CASE WHEN cg.CustomerGroupCode IN (${PrismaWhere.join(SUBDIST_GROUP_CODES)})
+            THEN 'Subdist' ELSE 'Reguler' END AS Kelompok
+        ${salesFromWhere}
+      ) x
+      GROUP BY GROUPING SETS ((x.NamaDept, x.Kelompok), (x.NamaDept), (x.Kelompok), ())
+      ORDER BY
+        GROUPING(x.NamaDept),
+        x.NamaDept,
+        GROUPING(x.Kelompok),
+        CASE x.Kelompok WHEN 'Subdist' THEN 0 ELSE 1 END
+    `;
+
+    return res.json({ data: rows, subdistGroups: SUBDIST_GROUP_CODES });
+  } catch (error) {
+    console.error("Failed to fetch sales summary per subdist:", error);
+    return res.status(500).json({
+      error: "Failed to fetch sales summary per subdist",
       details: process.env.NODE_ENV === 'development' ? error.message || String(error) : 'An internal server error occurred'
     });
   }
