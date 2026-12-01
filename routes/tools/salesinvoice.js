@@ -79,6 +79,7 @@ router.get("/", async (req, res) => {
           FORMAT(sih.TglFakturP, 'yyyy-MM-dd') AS TglFakturP,
           sih.TypeTrn,
           sih.NoFjDulu,
+          sih.TaxTransactionCode,
           sih.Dpp,
           sih.PPN,
           sih.GrandTotal,
@@ -223,6 +224,45 @@ router.get("/:id", async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Failed to fetch sales invoice detail", details: error.message });
+  }
+});
+
+const TAX_TRANSACTION_CODES = ['02', '04'];
+
+// Change the tax transaction code (kode transaksi faktur pajak). FAS and ADM only.
+router.patch("/:id/taxcode", async (req, res) => {
+  try {
+    if (!['FAS', 'ADM'].includes(req.user.role)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const { id } = req.params;
+    if (!UUID_RE.test(id)) {
+      return res.status(400).json({ error: "Invalid invoice id" });
+    }
+
+    const { taxTransactionCode } = req.body;
+    if (!TAX_TRANSACTION_CODES.includes(taxTransactionCode)) {
+      return res.status(400).json({ error: `Kode pajak harus salah satu dari ${TAX_TRANSACTION_CODES.join(', ')}` });
+    }
+
+    const year = parseInt(req.query.year) || new Date().getFullYear();
+    const db = year >= 2026 ? prisma2026 : prisma;
+
+    const updated = await db.$executeRaw`
+      UPDATE SalesInvoiceHeaders
+      SET TaxTransactionCode = ${taxTransactionCode}
+      WHERE SalesInvoiceHeaderId = ${id}
+    `;
+    if (updated === 0) {
+      return res.status(404).json({ error: "Sales invoice not found" });
+    }
+
+    console.log(`TaxTransactionCode ${id} -> ${taxTransactionCode} by ${req.user.username}`);
+    res.json({ message: "Kode pajak berhasil diubah", taxTransactionCode });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Failed to update tax transaction code", details: error.message });
   }
 });
 
