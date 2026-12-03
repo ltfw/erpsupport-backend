@@ -12,6 +12,7 @@ const departmentsRoutes = require('./routes/department');
 const supplierRoutes = require('./routes/supplier');
 const lainLainRoutes = require('./routes/tools/others');
 const salesInvoiceRoutes = require('./routes/tools/salesinvoice');
+const expiredDateRoutes = require('./routes/tools/expireddate');
 const dashboardRoutes = require('./routes/dashboard');
 const navigationsRoutes = require('./routes/navigations');
 const rayoncabangRoutes = require('./routes/reports/rayoncabang');
@@ -94,6 +95,7 @@ app.use('/hutang/konfirmasihutang', authenticateToken, konfirmasiHutangRoutes);
 app.use('/master/alkes', authenticateToken, masteralkesRoutes);
 app.use('/master/cabangalkes', authenticateToken, cabangAlkesRoutes);
 app.use('/tools/salesinvoice', authenticateToken, salesInvoiceRoutes);
+app.use('/tools/expireddate', authenticateToken, expiredDateRoutes);
 app.use('/dashboard', authenticateToken, dashboardRoutes);
 
 app.use('/others', lainLainRoutes);
