@@ -290,6 +290,7 @@ router.get("/summary-subdist", async (req, res) => {
     const rows = await prismaBase.$queryRaw`
       SELECT
         x.Kelompok,
+        x.KodeDept,
         x.NamaDept,
         CASE WHEN GROUPING(x.NamaDept) = 0 AND GROUPING(x.Kelompok) = 1 THEN 1 ELSE 0 END AS IsCabangTotal,
         CASE WHEN GROUPING(x.NamaDept) = 1 AND GROUPING(x.Kelompok) = 0 THEN 1 ELSE 0 END AS IsJenisTotal,
@@ -300,14 +301,15 @@ router.get("/summary-subdist", async (req, res) => {
         SUM(x.TotalValueDisc) AS TotalValueDisc
       FROM (
         SELECT DISTINCT ${salesColumns},
+          d.KodeDept,
           CASE WHEN cg.CustomerGroupCode IN (${PrismaWhere.join(SUBDIST_GROUP_CODES)})
             THEN 'Subdist' ELSE 'Reguler' END AS Kelompok
         ${salesFromWhere}
       ) x
-      GROUP BY GROUPING SETS ((x.NamaDept, x.Kelompok), (x.NamaDept), (x.Kelompok), ())
+      GROUP BY GROUPING SETS ((x.KodeDept, x.NamaDept, x.Kelompok), (x.KodeDept, x.NamaDept), (x.Kelompok), ())
       ORDER BY
         GROUPING(x.NamaDept),
-        x.NamaDept,
+        x.KodeDept,
         GROUPING(x.Kelompok),
         CASE x.Kelompok WHEN 'Subdist' THEN 0 ELSE 1 END
     `;
@@ -317,6 +319,50 @@ router.get("/summary-subdist", async (req, res) => {
     console.error("Failed to fetch sales summary per subdist:", error);
     return res.status(500).json({
       error: "Failed to fetch sales summary per subdist",
+      details: process.env.NODE_ENV === 'development' ? error.message || String(error) : 'An internal server error occurred'
+    });
+  }
+});
+
+// Sales summed per branch and per salesman, over the same rows as the detail list.
+// Same access as the detail list: non-ADM users only see their own branch (see buildSalesQuery).
+// GROUPING SETS adds a total per branch (IsCabangTotal) and a grand total (IsGrandTotal).
+router.get("/summary-salesman", async (req, res) => {
+  try {
+    const query = buildSalesQuery(req);
+    if (query.error) {
+      return res.status(400).json({ error: query.error });
+    }
+    const { prismaBase, salesColumns, salesFromWhere } = query;
+
+    const rows = await prismaBase.$queryRaw`
+      SELECT
+        x.NamaDept,
+        x.KodeSales,
+        x.NamaSales,
+        CASE WHEN GROUPING(x.NamaDept) = 0 AND GROUPING(x.KodeSales) = 1 THEN 1 ELSE 0 END AS IsCabangTotal,
+        CASE WHEN GROUPING(x.NamaDept) = 1 THEN 1 ELSE 0 END AS IsGrandTotal,
+        SUM(x.ValueHNA) AS ValueHNA,
+        SUM(x.ValueDiscDist) AS ValueDiscDist,
+        SUM(x.ValueDiscPrinc) AS ValueDiscPrinc,
+        SUM(x.TotalValueDisc) AS TotalValueDisc
+      FROM (
+        SELECT DISTINCT ${salesColumns}, s.KodeSales
+        ${salesFromWhere}
+      ) x
+      GROUP BY GROUPING SETS ((x.NamaDept, x.KodeSales, x.NamaSales), (x.NamaDept), ())
+      ORDER BY
+        GROUPING(x.NamaDept),
+        x.NamaDept,
+        GROUPING(x.KodeSales),
+        x.NamaSales
+    `;
+
+    return res.json({ data: rows });
+  } catch (error) {
+    console.error("Failed to fetch sales summary per salesman:", error);
+    return res.status(500).json({
+      error: "Failed to fetch sales summary per salesman",
       details: process.env.NODE_ENV === 'development' ? error.message || String(error) : 'An internal server error occurred'
     });
   }
