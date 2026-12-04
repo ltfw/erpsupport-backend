@@ -108,6 +108,40 @@ router.get("/batches", async (req, res) => {
   }
 });
 
+// Every item + batch (across all items, no search needed) whose transactions carry more than
+// one expiry date, listed once per distinct date. An empty expiry date counts as a date of its own.
+router.get("/double", async (req, res) => {
+  try {
+    const rows = await prisma.$queryRaw`
+      WITH batches AS (
+        SELECT ist.InventoryId, bnt.BatchNumber, CONVERT(date, bnt.TglExpired) AS TglExpired
+        FROM BatchNumberTransactions bnt
+        JOIN InventoryStocks ist ON ist.InventoryStockId = bnt.InventoryStockId
+      ),
+      doubles AS (
+        SELECT InventoryId, BatchNumber
+        FROM batches
+        GROUP BY InventoryId, BatchNumber
+        HAVING COUNT(DISTINCT TglExpired) + MAX(CASE WHEN TglExpired IS NULL THEN 1 ELSE 0 END) > 1
+      )
+      SELECT DISTINCT
+        i.KodeItem,
+        i.NamaBarang,
+        b.BatchNumber,
+        FORMAT(b.TglExpired, 'yyyy-MM-dd') AS TglExpired
+      FROM batches b
+      JOIN doubles d ON d.InventoryId = b.InventoryId AND d.BatchNumber = b.BatchNumber
+      JOIN Inventories i ON i.InventoryId = b.InventoryId
+      ORDER BY i.KodeItem, b.BatchNumber, TglExpired
+    `;
+
+    res.json({ data: rows });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Failed to fetch double expired dates", details: error.message });
+  }
+});
+
 // Set one expiry date on every record of an item + batch: the batch ledger and the source
 // documents (receipts, purchase bills, inventory transactions). ADM only.
 router.post("/update", async (req, res) => {
