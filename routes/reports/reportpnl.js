@@ -45,6 +45,39 @@ router.get("/report", async (req, res) => {
                        CAST(NULL AS INT) AS bulan, CAST(NULL AS FLOAT) AS total
                 WHERE 1 = 0`;
 
+        // Tab Detail V2: Beban Operasional (601xxx & 602xxx) dirinci per akun di atas baris totalnya
+        const breakdownBeban = req.query.breakdown_beban === '1';
+
+        // Penyesuaian 2025 hanya tersedia sebagai angka gabungan, jadi ditampilkan sebagai
+        // baris tersendiri supaya jumlah rincian tetap sama dengan total Beban Operasional
+        const bebanDetailRows = breakdownBeban
+            ? PrismaWhere.sql`
+        UNION ALL
+
+        SELECT KodeGl,
+            COALESCE(MAX(CASE WHEN tahun = @tahun_now THEN NamaGl END), MAX(NamaGl)),
+            SUM(CASE WHEN tahun = @tahun_now  AND bulan = @bulan THEN total ELSE 0 END),
+            SUM(CASE WHEN tahun = @tahun_prev AND bulan = @bulan THEN total ELSE 0 END),
+            SUM(CASE WHEN tahun = @tahun_now  THEN total ELSE 0 END),
+            SUM(CASE WHEN tahun = @tahun_prev THEN total ELSE 0 END),
+            12.1
+        FROM AllData
+        WHERE KodeGl LIKE '601%' OR KodeGl LIKE '602%'
+        GROUP BY KodeGl
+
+        UNION ALL
+
+        SELECT '', 'Beban Operasional Jan-Feb 2025 (tanpa rincian akun)', 0, Bulanan, 0, Ytd, 12.2
+        FROM AdjAgg
+        WHERE KodeGl = '601099-602199'`
+            : PrismaWhere.sql``;
+
+        // CAST langsung dari FLOAT ke NVARCHAR hanya menyisakan 6 digit (mis. 1.11595e+010),
+        // sehingga rincian tidak akan cocok dengan totalnya
+        const amountText = (column) => breakdownBeban
+            ? PrismaWhere.raw(`CAST(CAST(${column} AS DECIMAL(25, 5)) AS NVARCHAR(50))`)
+            : PrismaWhere.raw(`CAST(${column} AS NVARCHAR)`);
+
         const baseQuery = PrismaWhere.sql`
       DECLARE @bulan      INT = ${month}
       DECLARE @tahun_now  INT = ${yearNow}
@@ -250,6 +283,7 @@ router.get("/report", async (req, res) => {
                 ELSE 99
             END as SortOrder
         FROM PivotedAdj
+        ${bebanDetailRows}
 
         UNION ALL
 
@@ -361,12 +395,12 @@ router.get("/report", async (req, res) => {
           KodeGl,
           NamaGl,
           CASE WHEN NamaGl = 'KLAIM DISKON'
-                THEN '(' + CAST(TahunIni  AS NVARCHAR) + ')'
-                ELSE CAST(TahunIni  AS NVARCHAR)
+                THEN '(' + ${amountText('TahunIni')} + ')'
+                ELSE ${amountText('TahunIni')}
             END as TahunIni,
             CASE WHEN NamaGl = 'KLAIM DISKON'
-                THEN '(' + CAST(TahunLalu AS NVARCHAR) + ')'
-                ELSE CAST(TahunLalu AS NVARCHAR)
+                THEN '(' + ${amountText('TahunLalu')} + ')'
+                ELSE ${amountText('TahunLalu')}
             END as TahunLalu,
             CASE
                 WHEN TahunLalu = 0 THEN NULL
@@ -374,13 +408,13 @@ router.get("/report", async (req, res) => {
             END as Growth,
             -- YTD tahun berjalan (Januari s/d bulan terpilih)
             CASE WHEN NamaGl = 'KLAIM DISKON'
-                THEN '(' + CAST(YtdIni AS NVARCHAR) + ')'
-                ELSE CAST(YtdIni AS NVARCHAR)
+                THEN '(' + ${amountText('YtdIni')} + ')'
+                ELSE ${amountText('YtdIni')}
             END as Ytd,
             -- YTD tahun lalu (periode yang sama)
             CASE WHEN NamaGl = 'KLAIM DISKON'
-                THEN '(' + CAST(YtdLalu AS NVARCHAR) + ')'
-                ELSE CAST(YtdLalu AS NVARCHAR)
+                THEN '(' + ${amountText('YtdLalu')} + ')'
+                ELSE ${amountText('YtdLalu')}
             END as YtdLalu,
             -- Pertumbuhan YTD dibanding YTD periode yang sama tahun lalu
             CASE
@@ -388,7 +422,7 @@ router.get("/report", async (req, res) => {
                 ELSE FORMAT((YtdIni - YtdLalu) / ABS(YtdLalu), 'P0')
             END as GrowthYtd
       FROM FinalReport
-      ORDER BY SortOrder
+      ORDER BY SortOrder, KodeGl
     `;
 
         const data = await prismaBase.$queryRaw`${baseQuery}`;
