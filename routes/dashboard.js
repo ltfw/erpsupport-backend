@@ -668,6 +668,8 @@ router.get("/summary", async (req, res) => {
         month: monthStart.format("YYYY-MM"),
         isCurrentMonth: monthStart.isSame(now, "month"),
         asOfDate: now.format("YYYY-MM-DD"),
+        // Server time (Asia/Jakarta) the figures were read, for the "data per" label
+        asOfTime: now.format("HH:mm"),
       },
       scope: {
         cabang,
