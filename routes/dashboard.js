@@ -3,7 +3,9 @@ const moment = require("moment-timezone");
 const { PrismaClient, Prisma } = require("../generated/dbtrans");
 const { PrismaClient: PrismaClient2026, Prisma: Prisma2026 } = require("../generated/dbtrans2026");
 const targets = require("../services/dashboardTargets");
+const problemOutlets = require("../services/dashboardProblemOutlets");
 const { customers: HO_CUSTOMER_LIST } = require("../config/ho-customers.json");
+const { customers: SATORIA_CUSTOMER_LIST } = require("../config/satoria-group.json");
 
 const router = express.Router();
 const prisma = new PrismaClient({ log: ["warn", "error"] });
@@ -24,6 +26,8 @@ const dbForYear = (year) =>
 const HO = "00";
 const SIDOARJO = "01";
 const HO_CUSTOMERS = [...new Set(HO_CUSTOMER_LIST.map((c) => c.kode))];
+// Group companies whose receivable gets its own row in the dashboard aging card
+const SATORIA_CUSTOMERS = [...new Set(SATORIA_CUSTOMER_LIST.map((c) => c.kode))];
 
 // SQL for the cabang a row belongs to on the dashboard. kodeCc and kodeLgn are trusted column names.
 const effectiveCabang = (P, kodeCc, kodeLgn) => {
@@ -197,6 +201,265 @@ router.put("/targets", async (req, res) => {
   }
 });
 
+// ---- Outlet bermasalah: customers flagged by hand, with the invoices that are the problem ----
+
+// Keeps the IN lists well under SQL Server's 2100-parameter limit
+const MAX_PROBLEM_FAKTUR = 500;
+const MAX_CATATAN = 500;
+// Rounding leaves sub-rupiah remainders on paid invoices; below this an invoice counts as paid
+const MIN_SISA = 1;
+const dateOnly = (d) => (d ? moment.utc(d).format("YYYY-MM-DD") : null);
+
+const departmentNames = async () => {
+  const rows = await prisma2026.$queryRaw`SELECT KodeDept, NamaDept FROM Departments`;
+  return new Map(rows.map((d) => [d.KodeDept, d.NamaDept]));
+};
+
+// Live outstanding of the stored invoices; an invoice paid since it was flagged shows sisa 0
+const problemOutletStatus = async (outlets, names) => {
+  const kodes = [...new Set(outlets.map((o) => o.kodeLgn))];
+  const fakturs = [...new Set(outlets.flatMap((o) => o.faktur))];
+  if (kodes.length === 0) return [];
+  const { join } = Prisma2026;
+  const cabangOf = effectiveCabang(Prisma2026, "c.KodeDept", "c.KodeLgn");
+  const [customers, invoices] = await Promise.all([
+    prisma2026.$queryRaw`
+      SELECT c.KodeLgn, c.NamaLgn, ${cabangOf} AS KodeDept
+      FROM Customers c
+      WHERE c.KodeLgn IN (${join(kodes)})
+    `,
+    fakturs.length === 0
+      ? []
+      : prisma2026.$queryRaw`
+          SELECT c.KodeLgn, ati.ParentTransaction AS NoFaktur,
+            MIN(ati.TglTrnFaktur) AS TglFaktur, MIN(ati.TglJtpFaktur) AS TglJtp,
+            SUM(ati.JumlahTrn) AS Sisa,
+            DATEDIFF(DAY, MIN(CAST(ati.TglJtpFaktur AS date)), CAST(GETDATE() AS date)) AS HariLewat
+          FROM ArTransactionItems ati
+          JOIN Customers c ON c.CustomerId = ati.CustomerId
+          WHERE c.KodeLgn IN (${join(kodes)}) AND ati.ParentTransaction IN (${join(fakturs)})
+          GROUP BY c.KodeLgn, ati.ParentTransaction
+        `,
+  ]);
+  const customerOf = new Map(customers.map((c) => [c.KodeLgn, c]));
+  const invoiceOf = new Map(invoices.map((r) => [`${r.KodeLgn}|${r.NoFaktur}`, r]));
+  return outlets.map((o) => {
+    const c = customerOf.get(o.kodeLgn);
+    const cabang = c?.KodeDept ?? o.cabang ?? null;
+    const faktur = o.faktur.map((no) => {
+      const r = invoiceOf.get(`${o.kodeLgn}|${no}`);
+      const raw = toNumber(r?.Sisa);
+      const sisa = raw >= MIN_SISA ? raw : 0;
+      return {
+        noFaktur: no,
+        tglFaktur: dateOnly(r?.TglFaktur),
+        tglJatuhTempo: dateOnly(r?.TglJtp),
+        sisa,
+        hariLewat: sisa > 0 && r ? toNumber(r.HariLewat) : null,
+      };
+    });
+    const open = faktur.filter((f) => f.sisa > 0);
+    return {
+      kodeLgn: o.kodeLgn,
+      namaLgn: c?.NamaLgn || o.namaLgn || o.kodeLgn,
+      cabang,
+      cabangNama: names.get(cabang) || cabang,
+      catatan: o.catatan || "",
+      updatedBy: o.updatedBy || null,
+      updatedAt: o.updatedAt || null,
+      faktur,
+      sisa: open.reduce((s, f) => s + f.sisa, 0),
+      fakturOutstanding: open.length,
+      hariLewatMax: open.length > 0 ? Math.max(...open.map((f) => f.hariLewat ?? 0)) : null,
+    };
+  });
+};
+
+// Customers that still have outstanding invoices, for the picker in the settings dialog
+router.get("/problem-outlets/customers", async (req, res) => {
+  if (!TARGET_EDIT_ROLES.includes(req.user.role)) {
+    return res.status(403).json({ error: "Tidak punya akses mengatur outlet bermasalah" });
+  }
+  const q = String(req.query.q || "").trim();
+  if (q.length < 2) return res.json({ customers: [] });
+  const like = `%${q}%`;
+  try {
+    const cabangOf = effectiveCabang(Prisma2026, "c.KodeDept", "c.KodeLgn");
+    const [rows, names] = await Promise.all([
+      prisma2026.$queryRaw`
+        SELECT TOP 20 o.KodeLgn, o.NamaLgn, o.KodeDept, COUNT(*) AS Faktur, SUM(o.Sisa) AS Sisa
+        FROM (
+          SELECT c.KodeLgn, c.NamaLgn, ${cabangOf} AS KodeDept, ati.ParentTransaction,
+            SUM(ati.JumlahTrn) AS Sisa
+          FROM ArTransactionItems ati
+          JOIN Customers c ON c.CustomerId = ati.CustomerId
+          WHERE c.KodeLgn LIKE ${like} OR c.NamaLgn LIKE ${like}
+          GROUP BY c.KodeLgn, c.NamaLgn, c.KodeDept, ati.ParentTransaction
+          HAVING SUM(ati.JumlahTrn) >= ${MIN_SISA}
+        ) o
+        GROUP BY o.KodeLgn, o.NamaLgn, o.KodeDept
+        ORDER BY o.NamaLgn
+      `,
+      departmentNames(),
+    ]);
+    res.json({
+      customers: rows.map((r) => ({
+        kodeLgn: r.KodeLgn,
+        namaLgn: r.NamaLgn,
+        cabang: r.KodeDept,
+        cabangNama: names.get(r.KodeDept) || r.KodeDept,
+        faktur: toNumber(r.Faktur),
+        sisa: toNumber(r.Sisa),
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to search problem-outlet customers:", error);
+    res.status(500).json({ error: "Pencarian customer gagal" });
+  }
+});
+
+// Outstanding invoices of one customer
+router.get("/problem-outlets/invoices", async (req, res) => {
+  if (!TARGET_EDIT_ROLES.includes(req.user.role)) {
+    return res.status(403).json({ error: "Tidak punya akses mengatur outlet bermasalah" });
+  }
+  const kodeLgn = String(req.query.customer || "").trim();
+  if (!kodeLgn) return res.status(400).json({ error: "customer wajib diisi" });
+  try {
+    const rows = await prisma2026.$queryRaw`
+      SELECT ati.ParentTransaction AS NoFaktur,
+        MIN(ati.TglTrnFaktur) AS TglFaktur, MIN(ati.TglJtpFaktur) AS TglJtp,
+        SUM(ati.JumlahTrn) AS Sisa,
+        DATEDIFF(DAY, MIN(CAST(ati.TglJtpFaktur AS date)), CAST(GETDATE() AS date)) AS HariLewat
+      FROM ArTransactionItems ati
+      JOIN Customers c ON c.CustomerId = ati.CustomerId
+      WHERE c.KodeLgn = ${kodeLgn}
+      GROUP BY ati.ParentTransaction
+      HAVING SUM(ati.JumlahTrn) >= ${MIN_SISA}
+      ORDER BY MIN(ati.TglJtpFaktur), ati.ParentTransaction
+    `;
+    res.json({
+      invoices: rows.map((r) => ({
+        noFaktur: r.NoFaktur,
+        tglFaktur: dateOnly(r.TglFaktur),
+        tglJatuhTempo: dateOnly(r.TglJtp),
+        sisa: toNumber(r.Sisa),
+        hariLewat: toNumber(r.HariLewat),
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to read problem-outlet invoices:", error);
+    res.status(500).json({ error: "Faktur outstanding tidak dapat dimuat" });
+  }
+});
+
+router.get("/problem-outlets", async (req, res) => {
+  if (!TARGET_EDIT_ROLES.includes(req.user.role)) {
+    return res.status(403).json({ error: "Tidak punya akses mengatur outlet bermasalah" });
+  }
+  try {
+    const [stored, names] = await Promise.all([problemOutlets.getAll(), departmentNames()]);
+    res.json({ outlets: await problemOutletStatus(stored, names) });
+  } catch (error) {
+    console.error("Failed to read problem outlets:", error);
+    res.status(500).json({ error: "Daftar outlet bermasalah tidak dapat dimuat" });
+  }
+});
+
+// Replaces the whole list, like the targets
+router.put("/problem-outlets", async (req, res) => {
+  if (!TARGET_EDIT_ROLES.includes(req.user.role)) {
+    return res.status(403).json({ error: "Tidak punya akses mengatur outlet bermasalah" });
+  }
+  const rows = req.body?.outlets;
+  if (!Array.isArray(rows)) {
+    return res.status(400).json({ error: "outlets must be an array" });
+  }
+  const seen = new Set();
+  const clean = [];
+  for (const r of rows) {
+    const kodeLgn = typeof r?.kodeLgn === "string" ? r.kodeLgn.trim() : "";
+    const faktur = Array.isArray(r?.faktur)
+      ? [...new Set(r.faktur.filter((f) => typeof f === "string" && f.trim()).map((f) => f.trim()))]
+      : [];
+    const catatan = typeof r?.catatan === "string" ? r.catatan.trim() : "";
+    if (!kodeLgn || faktur.length === 0) {
+      return res.status(400).json({ error: `Outlet ${kodeLgn || "?"} harus punya minimal satu faktur` });
+    }
+    if (seen.has(kodeLgn)) {
+      return res.status(400).json({ error: `Outlet ${kodeLgn} tercantum dua kali` });
+    }
+    if (catatan.length > MAX_CATATAN) {
+      return res.status(400).json({ error: `Catatan outlet ${kodeLgn} maksimal ${MAX_CATATAN} karakter` });
+    }
+    seen.add(kodeLgn);
+    clean.push({ kodeLgn, faktur, catatan });
+  }
+  const totalFaktur = clean.reduce((s, o) => s + o.faktur.length, 0);
+  if (totalFaktur > MAX_PROBLEM_FAKTUR) {
+    return res.status(400).json({ error: `Maksimal ${MAX_PROBLEM_FAKTUR} faktur untuk semua outlet` });
+  }
+
+  try {
+    const existing = new Map((await problemOutlets.getAll()).map((o) => [o.kodeLgn, o]));
+    let customerOf = new Map();
+    const owned = new Set();
+    if (clean.length > 0) {
+      const { join } = Prisma2026;
+      const kodes = clean.map((o) => o.kodeLgn);
+      const fakturs = [...new Set(clean.flatMap((o) => o.faktur))];
+      const cabangOf = effectiveCabang(Prisma2026, "c.KodeDept", "c.KodeLgn");
+      const [customers, pairs] = await Promise.all([
+        prisma2026.$queryRaw`
+          SELECT c.KodeLgn, c.NamaLgn, ${cabangOf} AS KodeDept
+          FROM Customers c WHERE c.KodeLgn IN (${join(kodes)})
+        `,
+        prisma2026.$queryRaw`
+          SELECT DISTINCT c.KodeLgn, ati.ParentTransaction AS NoFaktur
+          FROM ArTransactionItems ati
+          JOIN Customers c ON c.CustomerId = ati.CustomerId
+          WHERE c.KodeLgn IN (${join(kodes)}) AND ati.ParentTransaction IN (${join(fakturs)})
+        `,
+      ]);
+      customerOf = new Map(customers.map((c) => [c.KodeLgn, c]));
+      pairs.forEach((p) => owned.add(`${p.KodeLgn}|${p.NoFaktur}`));
+    }
+
+    const now = new Date().toISOString();
+    const outlets = [];
+    for (const o of clean) {
+      const c = customerOf.get(o.kodeLgn);
+      if (!c) return res.status(400).json({ error: `Customer ${o.kodeLgn} tidak ditemukan` });
+      const foreign = o.faktur.find((f) => !owned.has(`${o.kodeLgn}|${f}`));
+      if (foreign) {
+        return res.status(400).json({ error: `Faktur ${foreign} bukan milik customer ${o.kodeLgn}` });
+      }
+      const prev = existing.get(o.kodeLgn);
+      const unchanged =
+        prev &&
+        prev.catatan === o.catatan &&
+        prev.faktur.length === o.faktur.length &&
+        prev.faktur.every((f) => o.faktur.includes(f));
+      outlets.push({
+        kodeLgn: o.kodeLgn,
+        namaLgn: c.NamaLgn,
+        cabang: c.KodeDept,
+        faktur: o.faktur,
+        catatan: o.catatan,
+        updatedBy: unchanged ? prev.updatedBy : req.user.username,
+        updatedAt: unchanged ? prev.updatedAt : now,
+      });
+    }
+
+    await problemOutlets.saveAll(outlets);
+    console.log("dashboard problem outlets saved =>", outlets.length, "by", req.user.username);
+    res.json({ saved: outlets.length });
+  } catch (error) {
+    console.error("Failed to save problem outlets:", error);
+    res.status(500).json({ error: "Daftar outlet bermasalah gagal disimpan" });
+  }
+});
+
 router.get("/summary", async (req, res) => {
   try {
     const now = moment.tz(TZ);
@@ -229,7 +492,7 @@ router.get("/summary", async (req, res) => {
     });
 
     const canChooseCabang = ALL_CABANG_ROLES.includes(req.user.role);
-    const [trend, kpi, byCabang, byGroup, topProducts, topCustomers, prevMonthPenjualan, collection, monthTargets, cabangList] = await Promise.all([
+    const [trend, kpi, byCabang, byGroup, topProducts, topCustomers, prevMonthPenjualan, collection, monthTargets, cabangList, storedOutlets] = await Promise.all([
       client.$queryRaw`
         SELECT MONTH(l.TglFaktur) AS Bulan,
           SUM(CASE WHEN l.TipeJual = 'E' THEN l.Penjualan ELSE 0 END) AS EKatalog,
@@ -282,6 +545,7 @@ router.get("/summary", async (req, res) => {
       vendor ? null : targets.getMonth(monthStart.format("YYYY-MM")),
       // Cabang names come from SDLdb002, the current master (SDLdb001 lacks newer cabang like Sidoarjo)
       prisma2026.$queryRaw`SELECT KodeDept, NamaDept FROM Departments ORDER BY KodeDept`,
+      vendor ? null : problemOutlets.getAll(),
     ]);
 
     // Receivables are customer-level, so vendor (principal) users don't see them.
@@ -302,7 +566,20 @@ router.get("/summary", async (req, res) => {
         GROUP BY x.KodeDept, x.ParentTransaction
         HAVING SUM(x.JumlahTrn) > 0
       `;
-      const [aging, perCabang] = await Promise.all([
+      // Same outstanding invoices, limited to the Satoria group customers
+      const satoriaOutstanding =
+        SATORIA_CUSTOMERS.length > 0
+          ? sql`
+              SELECT ati.ParentTransaction, SUM(ati.JumlahTrn) AS Outstanding,
+                DATEDIFF(DAY, MIN(CAST(ati.TglJtpFaktur AS date)), CAST(GETDATE() AS date)) AS HariLewat
+              FROM ArTransactionItems ati
+              JOIN Customers c ON c.CustomerId = ati.CustomerId
+              WHERE c.KodeLgn IN (${join(SATORIA_CUSTOMERS)}) ${cabangFilter}
+              GROUP BY ati.ParentTransaction
+              HAVING SUM(ati.JumlahTrn) > 0
+            `
+          : null;
+      const [aging, perCabang, satoriaAging] = await Promise.all([
         prisma2026.$queryRaw`
           SELECT
             COUNT(*) AS Faktur,
@@ -323,6 +600,19 @@ router.get("/summary", async (req, res) => {
           GROUP BY o.KodeDept, d.NamaDept
           ORDER BY Total DESC
         `,
+        satoriaOutstanding
+          ? prisma2026.$queryRaw`
+              SELECT
+                COUNT(*) AS Faktur,
+                SUM(o.Outstanding) AS Total,
+                SUM(CASE WHEN o.HariLewat <= 0 THEN o.Outstanding ELSE 0 END) AS BelumJatuhTempo,
+                SUM(CASE WHEN o.HariLewat BETWEEN 1 AND 30 THEN o.Outstanding ELSE 0 END) AS Lewat1_30,
+                SUM(CASE WHEN o.HariLewat BETWEEN 31 AND 60 THEN o.Outstanding ELSE 0 END) AS Lewat31_60,
+                SUM(CASE WHEN o.HariLewat BETWEEN 61 AND 90 THEN o.Outstanding ELSE 0 END) AS Lewat61_90,
+                SUM(CASE WHEN o.HariLewat > 90 THEN o.Outstanding ELSE 0 END) AS Lewat90
+              FROM (${satoriaOutstanding}) o
+            `
+          : [],
       ]);
       const a = aging[0] || {};
       piutang = {
@@ -341,11 +631,34 @@ router.get("/summary", async (req, res) => {
           total: toNumber(r.Total),
           jatuhTempo: toNumber(r.JatuhTempo),
         })),
+        // Part of the totals above; the dashboard moves it out of the aging rows into its own row.
+        // Buckets are in the same order as aging.
+        grupSatoria: (() => {
+          const g = satoriaAging[0] || {};
+          return {
+            customers: SATORIA_CUSTOMERS,
+            total: toNumber(g.Total),
+            faktur: toNumber(g.Faktur),
+            aging: [g.BelumJatuhTempo, g.Lewat1_30, g.Lewat31_60, g.Lewat61_90, g.Lewat90].map(toNumber),
+          };
+        })(),
         asOf: now.format("YYYY-MM-DD"),
       };
     }
 
     const cabangName = new Map(cabangList.map((d) => [d.KodeDept, d.NamaDept]));
+
+    // Customer-level like piutang, so vendor (principal) users don't see it
+    let outletBermasalah = null;
+    if (!vendor) {
+      const status = await problemOutletStatus(storedOutlets, cabangName);
+      outletBermasalah = {
+        canEdit: TARGET_EDIT_ROLES.includes(req.user.role),
+        outlets: status
+          .filter((o) => cabang.length === 0 || cabang.includes(o.cabang))
+          .sort((a, b) => b.sisa - a.sisa),
+      };
+    }
     const k = kpi[0] || {};
     const trendByMonth = new Map(trend.map((r) => [Number(r.Bulan), r]));
     const ytd = trend.reduce((sum, r) => sum + toNumber(r.EKatalog) + toNumber(r.Reguler), 0);
@@ -395,6 +708,7 @@ router.get("/summary", async (req, res) => {
         })),
       },
       piutang,
+      outletBermasalah,
       target: vendor
         ? null
         : (() => {

@@ -1,0 +1,9 @@
+{
+  "keterangan": "Customer yang dihitung sebagai Piutang Satoria Group di card Umur piutang dashboard. Piutangnya dipisahkan dari baris umur (1-30, 31-60, dst.) supaya tidak terhitung dua kali.",
+  "customers": [
+    { "kode": "C001172", "nama": "PT SATORIA AGRO INDUSTRI" },
+    { "kode": "C000392", "nama": "PT. SATORIA AGRO INDUSTRI" },
+    { "kode": "C001173", "nama": "SATORIA ANEKA INDUSTRI" },
+    { "kode": "C000391", "nama": "PT Satoria Niaga" }
+  ]
+}
