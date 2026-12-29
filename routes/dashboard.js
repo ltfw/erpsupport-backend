@@ -55,7 +55,8 @@ const resolveCabang = (user, requested) => {
 // The principal discount is borne by the principal, so the PNL never deducts it.
 // Distributor discount claim invoices (YY/DSI/HO/MM/nnnnn, BB- items) post to 710099
 // Pendapatan Lain-lain, which the PNL excludes, so they are left out here too.
-const salesLines = (P, { start, end, cabang, vendor }) => {
+// exclude: optional SQL condition from outsideDoar, for figures that leave some customers out
+const salesLines = (P, { start, end, cabang, vendor, exclude }) => {
   const cabangOf = effectiveCabang(P, "sih.KodeCc", "cu.KodeLgn");
   return P.sql`
   SELECT
@@ -85,6 +86,7 @@ const salesLines = (P, { start, end, cabang, vendor }) => {
     AND sih.NoBukti NOT LIKE '__/DSI/%'
     ${cabang.length > 0 ? P.sql`AND ${cabangOf} IN (${P.join(cabang)})` : P.sql``}
     ${vendor ? P.sql`AND is3.KodeLgn = ${vendor}` : P.sql``}
+    ${exclude || P.sql``}
 `;
 };
 
@@ -121,6 +123,111 @@ const collectionTotal = async (monthStart, cabang) => {
       ${cabang.length > 0 ? P.sql`AND ${effectiveCabang(P, "i.KodeCc", "cu.KodeLgn")} IN (${P.join(cabang)})` : P.sql``}
   `;
   return toNumber(rows[0]?.Collection);
+};
+
+// The AR ledger starts here: before it only opening balances exist, without their payments
+const AR_LEDGER_START = "2025-03-01";
+
+// Opening-balance invoices carry one gross amount, no DPP/PPN split; the effective rate is 11%
+const PPN_RATE = 0.11;
+
+// DOAR leaves out the Satoria group and the invoices flagged under Outlet bermasalah, in both the
+// receivable and the net sales. kodeLgn and noFaktur are trusted column names.
+const outsideDoar = (P, outlets, kodeLgn, noFaktur) => {
+  const fakturs = [...new Set(outlets.flatMap((o) => o.faktur))];
+  return P.sql`
+    ${SATORIA_CUSTOMERS.length > 0
+      ? P.sql`AND ISNULL(${P.raw(kodeLgn)}, '') NOT IN (${P.join(SATORIA_CUSTOMERS)})`
+      : P.sql``}
+    ${fakturs.length > 0
+      ? P.sql`AND ISNULL(${P.raw(noFaktur)}, '') NOT IN (${P.join(fakturs)})`
+      : P.sql``}
+  `;
+};
+
+// Net sales per month from January to monthStart, for DOAR
+const doarSalesByMonth = async (monthStart, cabang, outlets) => {
+  const { client, P } = dbForYear(monthStart.year());
+  const lines = salesLines(P, {
+    start: fmt(monthStart.clone().startOf("year")),
+    end: fmt(monthStart.clone().add(1, "month")),
+    cabang,
+    exclude: outsideDoar(P, outlets, "cu.KodeLgn", "sih.NoBukti"),
+  });
+  const rows = await client.$queryRaw`
+    SELECT MONTH(l.TglFaktur) AS Bulan, SUM(l.Nett) AS Bersih
+    FROM (${lines}) l
+    GROUP BY MONTH(l.TglFaktur)
+  `;
+  return new Map(rows.map((r) => [Number(r.Bulan), toNumber(r.Bersih)]));
+};
+
+// Outstanding receivable at the end of every month from January to monthStart, as a Map of
+// month number -> { total, dpp }. Each position counts only ledger rows dated up to that month end, so
+// later payments don't lower it. Same rule as the aging card: invoices with a remainder above 0.
+// dpp is the remainder without PPN: PPN still waiting for its SSP (nota debit less SSP received)
+// comes off first, the rest is split by the invoice's own DPP and PPN.
+//
+// The ledger is read once: each invoice gets its running remainder per month it moved in, and the
+// query returns only how much the total changed that month. Adding those up gives the positions.
+const receivableByMonth = async (monthStart, cabang, outlets) => {
+  const { client, P } = dbForYear(monthStart.year());
+  const cabangOf = effectiveCabang(P, "c.KodeDept", "c.KodeLgn");
+  const running = (col) =>
+    P.sql`SUM(SUM(${P.raw(col)})) OVER (PARTITION BY x.KodeDept, x.ParentTransaction ORDER BY x.Bulan ROWS UNBOUNDED PRECEDING)`;
+  const rows = await client.$queryRaw`
+    WITH movement AS (
+      SELECT ${cabangOf} AS KodeDept, ati.ParentTransaction, ati.JumlahTrn,
+        CASE WHEN ati.TypeTrn IN ('C', 'N') THEN ati.JumlahTrn ELSE 0 END AS Dpp,
+        CASE WHEN ati.TypeTrn = 'F' THEN ati.JumlahTrn ELSE 0 END AS Ppn,
+        CASE WHEN ati.JenisSsp = 'PPN' AND (ati.TypeTrn = 'D' OR (ati.TypeTrn = 'O' AND ati.IsArSsp = 1))
+          THEN ati.JumlahTrn ELSE 0 END AS PpnSsp,
+        CASE WHEN ati.TglTrn < ${fmt(monthStart.clone().startOf("year"))} THEN 0
+          ELSE MONTH(ati.TglTrn) END AS Bulan
+      FROM ArTransactionItems ati
+      JOIN Customers c ON c.CustomerId = ati.CustomerId
+      WHERE ati.TglTrn < ${fmt(monthStart.clone().add(1, "month"))}
+        ${cabang.length > 0 ? P.sql`AND ${cabangOf} IN (${P.join(cabang)})` : P.sql``}
+        ${outsideDoar(P, outlets, "c.KodeLgn", "ati.ParentTransaction")}
+    ),
+    position AS (
+      SELECT x.KodeDept, x.ParentTransaction, x.Bulan,
+        ${running("x.JumlahTrn")} AS Sisa,
+        ${running("x.Dpp")} AS Dpp,
+        ${running("x.Ppn")} AS Ppn,
+        ${running("x.PpnSsp")} AS PpnSsp
+      FROM movement x
+      GROUP BY x.KodeDept, x.ParentTransaction, x.Bulan
+    ),
+    outstanding AS (
+      SELECT o.KodeDept, o.ParentTransaction, o.Bulan,
+        CASE WHEN o.Sisa > 0 THEN o.Sisa ELSE 0 END AS Total,
+        CASE WHEN o.Sisa > 0 THEN
+          CAST(o.Sisa - CASE WHEN o.PpnSsp <= 0 THEN 0
+            WHEN o.PpnSsp > o.Sisa THEN o.Sisa ELSE o.PpnSsp END AS float)
+          * CASE WHEN o.Dpp > 0 THEN CAST(o.Dpp AS float) / CAST(o.Dpp + o.Ppn AS float)
+            ELSE ${P.raw(String(1 / (1 + PPN_RATE)))} END
+          ELSE 0 END AS Dpp
+      FROM position o
+    ),
+    change AS (
+      SELECT o.Bulan,
+        o.Total - LAG(o.Total, 1, 0) OVER (PARTITION BY o.KodeDept, o.ParentTransaction ORDER BY o.Bulan) AS Total,
+        o.Dpp - LAG(o.Dpp, 1, 0) OVER (PARTITION BY o.KodeDept, o.ParentTransaction ORDER BY o.Bulan) AS Dpp
+      FROM outstanding o
+    )
+    SELECT Bulan, SUM(Total) AS Total, SUM(Dpp) AS Dpp FROM change GROUP BY Bulan
+  `;
+  const changeOf = new Map(rows.map((r) => [Number(r.Bulan), r]));
+  const positions = new Map();
+  let total = 0;
+  let dpp = 0;
+  for (let bulan = 0; bulan <= monthStart.month() + 1; bulan++) {
+    total += toNumber(changeOf.get(bulan)?.Total);
+    dpp += toNumber(changeOf.get(bulan)?.Dpp);
+    if (bulan > 0) positions.set(bulan, { total, dpp });
+  }
+  return positions;
 };
 
 // Sum the cabang targets in scope; null when none of them has a target set
@@ -492,7 +599,9 @@ router.get("/summary", async (req, res) => {
     });
 
     const canChooseCabang = ALL_CABANG_ROLES.includes(req.user.role);
-    const [trend, kpi, byCabang, byGroup, topProducts, topCustomers, prevMonthPenjualan, collection, monthTargets, cabangList, storedOutlets] = await Promise.all([
+    // Customer-level like piutang, so vendor (principal) users don't see it
+    const storedOutlets = vendor ? null : await problemOutlets.getAll();
+    const [trend, kpi, byCabang, byGroup, topProducts, topCustomers, prevMonthPenjualan, collection, monthTargets, cabangList, arByMonth, doarSales] = await Promise.all([
       client.$queryRaw`
         SELECT MONTH(l.TglFaktur) AS Bulan,
           SUM(CASE WHEN l.TipeJual = 'E' THEN l.Penjualan ELSE 0 END) AS EKatalog,
@@ -545,7 +654,8 @@ router.get("/summary", async (req, res) => {
       vendor ? null : targets.getMonth(monthStart.format("YYYY-MM")),
       // Cabang names come from SDLdb002, the current master (SDLdb001 lacks newer cabang like Sidoarjo)
       prisma2026.$queryRaw`SELECT KodeDept, NamaDept FROM Departments ORDER BY KodeDept`,
-      vendor ? null : problemOutlets.getAll(),
+      vendor ? null : receivableByMonth(monthStart, cabang, storedOutlets),
+      vendor ? null : doarSalesByMonth(monthStart, cabang, storedOutlets),
     ]);
 
     // Receivables are customer-level, so vendor (principal) users don't see them.
@@ -661,6 +771,26 @@ router.get("/summary", async (req, res) => {
     }
     const k = kpi[0] || {};
     const trendByMonth = new Map(trend.map((r) => [Number(r.Bulan), r]));
+    // DOAR = outstanding AR at month end / net sales of the month x days in the month.
+    // piutang/hari include PPN; piutangDpp/hariDpp are the same without it.
+    // hari is null when it can't be computed: no net sales, or before the AR ledger starts.
+    const doar = arByMonth && Array.from({ length: monthStart.month() + 1 }, (_, idx) => {
+      const m = yearStart.clone().month(idx);
+      const inLedger = fmt(m) >= AR_LEDGER_START;
+      const ar = inLedger ? arByMonth.get(idx + 1) || { total: 0, dpp: 0 } : null;
+      const penjualanBersih = doarSales.get(idx + 1) || 0;
+      const jumlahHari = m.daysInMonth();
+      const days = (v) => (ar && penjualanBersih > 0 ? (v / penjualanBersih) * jumlahHari : null);
+      return {
+        bulan: idx + 1,
+        piutang: ar ? ar.total : null,
+        piutangDpp: ar ? ar.dpp : null,
+        penjualanBersih,
+        jumlahHari,
+        hari: days(ar?.total),
+        hariDpp: days(ar?.dpp),
+      };
+    });
     const ytd = trend.reduce((sum, r) => sum + toNumber(r.EKatalog) + toNumber(r.Reguler), 0);
 
     res.json({
@@ -710,6 +840,8 @@ router.get("/summary", async (req, res) => {
         })),
       },
       piutang,
+      // One entry per month from January to the chosen month; null for vendor users
+      doar,
       outletBermasalah,
       target: vendor
         ? null
