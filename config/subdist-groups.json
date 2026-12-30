@@ -1,0 +1,7 @@
+{
+  "keterangan": "Kode grup pelanggan yang dihitung sebagai subdist, dipakai laporan Summary per Subdist dan dashboard. Grup lain masuk non subdist.",
+  "groups": [
+    { "kode": "FAS", "nama": "Subdist PBF dan DAK" },
+    { "kode": "SDP", "nama": "SUBDIS PEDAGANG BESAR FARMASI" }
+  ]
+}

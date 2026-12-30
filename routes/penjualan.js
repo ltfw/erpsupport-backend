@@ -270,7 +270,7 @@ router.get("/", async (req, res) => {
 });
 
 // Customer groups counted as subdist; every other group is non subdist.
-const SUBDIST_GROUP_CODES = ['FAS', 'SDP'];
+const SUBDIST_GROUP_CODES = require("../config/subdist-groups.json").groups.map((g) => g.kode);
 
 // Sales summed per branch and per jenis (Subdist / Reguler), over the same rows as the detail list. ADM and FAS only.
 // GROUPING SETS adds a total per branch (IsCabangTotal), a total per jenis across all branches
